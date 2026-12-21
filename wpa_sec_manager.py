@@ -267,8 +267,8 @@ function closeQR() {
 </html>
 """
 class WpaSecManager(plugins.Plugin):
-    __author__ = 'Custom'
-    __version__ = '1.2.0'
+    __author__ = '666'
+    __version__ = '1.2.1'
     __license__ = 'GPL3'
     __description__ = 'Manage wpa-sec.cracked.potfile with search, exact-SSID deduplication, CSV export, QR codes, and WiGLE links.'
 
