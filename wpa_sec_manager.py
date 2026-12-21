@@ -22,9 +22,9 @@ def build_wigle_url(formatted_bssid):
     """Builds a direct WiGLE search URL using the netid (BSSID) parameter."""
     if len(formatted_bssid) == 17:
         encoded_mac = urllib.parse.quote(formatted_bssid)
-        return f"https://wigle.net{encoded_mac}"
+        base = "https://wigle.net"
+        return f"{base}/search?netid={encoded_mac}"
     return ""
-
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
