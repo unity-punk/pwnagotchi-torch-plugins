@@ -28,7 +28,6 @@ Web UI access at http://pwnagotchi.local:8080/plugins/wpa_sec_manager
 [Pwnagotchi torch v2.9.5.8](https://github.com/jayofelony/pwnagotchi/releases/tag/v2.9.5.8)  
 wpa-sec Plugin installed and working
 qrencode must be installed and working
-  ``` sudo apt install qrencode ```
 
 INSTALL:
 install qrencode
