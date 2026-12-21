@@ -1,233 +1,281 @@
 import os
-import io
 import csv
-import hashlib
+import io
+import shutil
 import logging
 import subprocess
+import urllib.parse
+from datetime import datetime
+from flask import Blueprint, render_template_string, request, redirect, url_for, Response, send_from_directory
 import pwnagotchi.plugins as plugins
-from flask import render_template_string, redirect, Response, send_from_directory, abort
+
+
+def format_bssid(raw_mac):
+    """Converts raw 12-char MAC (aabbccddeeff) into colon-separated AA:BB:CC:DD:EE:FF."""
+    clean = raw_mac.strip().replace(":", "").replace("-", "").upper()
+    if len(clean) == 12:
+        return ":".join(clean[i:i + 2] for i in range(0, 12, 2))
+    return raw_mac.strip()
+
+
+def build_wigle_url(formatted_bssid):
+    """Builds a direct WiGLE search URL using the netid (BSSID) parameter."""
+    if len(formatted_bssid) == 17:
+        encoded_mac = urllib.parse.quote(formatted_bssid)
+        return f"https://wigle.net{encoded_mac}"
+    return ""
+
 
 HTML_TEMPLATE = """
-{% extends "base.html" %}
-{% set active_page = "plugins" %}
-
-{% block title %}
-    WPA-SEC Potfile Manager
-{% endblock %}
-
-{% block styles %}
-{{ super() }}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WPA-Sec Potfile Manager</title>
     <style>
-        .wsm-controls {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 15px;
-            flex-wrap: wrap;
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #121212;
+            color: #e0e0e0;
+            margin: 0;
+            padding: 20px;
         }
-        #wsmSearch {
+        .container {
+            max-width: 1100px;
+            margin: 0 auto;
+        }
+        h1 {
+            color: #00e676;
+            margin-bottom: 5px;
+        }
+        .subtitle {
+            color: #9e9e9e;
+            font-size: 0.9em;
+            margin-bottom: 20px;
+        }
+        .toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 20px;
+            align-items: center;
+        }
+        input[type="text"] {
             flex: 1;
             min-width: 220px;
-            padding: 8px 10px;
-            font-size: 16px;
-            border: 1px solid #ccc;
-            border-radius: 4px;
-        }
-        .wsm-btn {
-            padding: 8px 14px;
-            font-size: 15px;
-            background-color: #2c3e50;
+            padding: 10px;
+            border-radius: 5px;
+            border: 1px solid #333;
+            background-color: #1e1e1e;
             color: #fff;
+            font-size: 1em;
+        }
+        .btn {
+            padding: 10px 15px;
             border: none;
-            border-radius: 4px;
-            text-decoration: none;
+            border-radius: 5px;
             cursor: pointer;
+            font-weight: bold;
+            text-decoration: none;
+            font-size: 0.9em;
             display: inline-block;
         }
-        .wsm-btn:hover {
-            background-color: #1a252f;
+        .btn-dedup {
+            background-color: #ff9100;
+            color: #000;
         }
-        .wsm-btn-csv {
-            background-color: #27ae60;
+        .btn-dedup:hover {
+            background-color: #ffab40;
         }
-        .wsm-btn-csv:hover {
-            background-color: #1e8449;
-        }
-        .wsm-btn-qr {
-            padding: 5px 10px;
-            font-size: 13px;
-            background-color: #2980b9;
+        .btn-csv {
+            background-color: #2979ff;
             color: #fff;
-            border: none;
-            border-radius: 4px;
-            cursor: pointer;
         }
-        .wsm-btn-qr:hover {
-            background-color: #1f618d;
+        .btn-csv:hover {
+            background-color: #448aff;
         }
-        .wsm-stats {
-            margin-bottom: 10px;
-            font-weight: bold;
+        .btn-qr {
+            background-color: #00e676;
+            color: #000;
+            padding: 6px 10px;
+            font-size: 0.85em;
         }
-        .wsm-table {
+        .btn-qr:hover {
+            background-color: #69f0ae;
+        }
+        .btn-wigle {
+            background-color: #7c4dff;
+            color: #fff;
+            padding: 6px 10px;
+            font-size: 0.85em;
+        }
+        .btn-wigle:hover {
+            background-color: #b388ff;
+            color: #000;
+        }
+        .alert {
+            background-color: #1b5e20;
+            color: #a5d6a7;
+            padding: 10px 15px;
+            border-radius: 5px;
+            margin-bottom: 15px;
+        }
+        table {
             width: 100%;
             border-collapse: collapse;
+            background-color: #1e1e1e;
+            border-radius: 8px;
+            overflow: hidden;
         }
-        .wsm-table th, .wsm-table td {
-            border: 1px solid #ddd;
-            padding: 8px;
+        th, td {
+            padding: 12px 15px;
             text-align: left;
-            word-break: break-all;
+            border-bottom: 1px solid #2c2c2c;
         }
-        .wsm-table th {
-            background-color: #f4f4f4;
+        th {
+            background-color: #252525;
+            color: #00e676;
+            font-weight: 600;
         }
-        /* QR Popup Modal */
-        .wsm-modal {
+        tr:hover {
+            background-color: #2a2a2a;
+        }
+        code {
+            background-color: #2c2c2c;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: monospace;
+            color: #80cbc4;
+        }
+        .qr-modal {
             display: none;
             position: fixed;
-            z-index: 9999;
+            z-index: 1000;
             left: 0;
             top: 0;
             width: 100%;
             height: 100%;
-            background-color: rgba(0, 0, 0, 0.65);
+            background-color: rgba(0, 0, 0, 0.8);
+            justify-content: center;
+            align-items: center;
         }
-        .wsm-modal-content {
-            background-color: #fff;
-            margin: 8% auto;
-            padding: 20px;
-            border-radius: 8px;
-            width: 90%;
-            max-width: 340px;
+        .qr-modal-content {
+            background-color: #1e1e1e;
+            padding: 25px;
+            border-radius: 10px;
             text-align: center;
-            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3);
+            max-width: 320px;
         }
-        .wsm-modal-content img {
-            width: 240px;
-            height: 240px;
-            margin: 12px 0;
-            border: 1px solid #eee;
-        }
-        .wsm-close {
-            float: right;
-            font-size: 24px;
-            font-weight: bold;
-            cursor: pointer;
-            color: #555;
-            line-height: 1;
-        }
-        .wsm-close:hover {
-            color: #000;
+        .qr-modal-content img {
+            max-width: 250px;
+            margin: 15px 0;
+            border: 8px solid #fff;
+            border-radius: 4px;
         }
     </style>
-{% endblock %}
+</head>
+<body>
+<div class="container">
+    <h1>WPA-Sec Potfile Manager</h1>
+    <div class="subtitle">Total Networks: <span id="entryCount">{{ entries|length }}</span> | File: <code>{{ potfile_path }}</code></div>
 
-{% block content %}
-    <h2>WPA-SEC Potfile Manager</h2>
-    
-    <div class="wsm-stats">
-        Showing <span id="wsmCount">{{ entries|length }}</span> of {{ entries|length }} unique SSIDs
+    {% if message %}
+    <div class="alert">{{ message }}</div>
+    {% endif %}
+
+    <div class="toolbar">
+        <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Search by SSID or BSSID...">
+        <form method="POST" action="{{ url_for('wpa_sec_manager.deduplicate') }}" style="margin:0;">
+            <button type="submit" class="btn btn-dedup" onclick="return confirm('Backup potfile and remove duplicate SSIDs?');">Remove Duplicate SSIDs</button>
+        </form>
+        <a href="{{ url_for('wpa_sec_manager.export_csv') }}" class="btn btn-csv">Export CSV</a>
     </div>
-    
-    <div class="wsm-controls">
-        <input type="text" id="wsmSearch" onkeyup="filterPotfile()" placeholder="Search by SSID, Password, BSSID, or Station...">
-        <a href="/plugins/wpa_sec_manager/clean" class="wsm-btn">Sort & Remove Duplicates</a>
-        <a href="/plugins/wpa_sec_manager/export" class="wsm-btn wsm-btn-csv">Export to CSV</a>
-    </div>
-    
-    <table class="wsm-table" id="wsmTable">
+
+    <table id="potfileTable">
         <thead>
             <tr>
                 <th>SSID</th>
+                <th>BSSID</th>
                 <th>Password</th>
-                <th>BSSID (AP)</th>
-                <th>Station MAC</th>
-                <th>Connect</th>
+                <th>WiGLE</th>
+                <th>QR Code</th>
             </tr>
         </thead>
         <tbody>
-            {% for row in entries %}
+            {% for entry in entries %}
             <tr>
-                <td><strong>{{ row.ssid }}</strong></td>
-                <td><code>{{ row.password }}</code></td>
-                <td>{{ row.bssid }}</td>
-                <td>{{ row.station }}</td>
+                <td><strong>{{ entry.ssid }}</strong></td>
+                <td><code>{{ entry.bssid }}</code></td>
+                <td><code>{{ entry.password }}</code></td>
                 <td>
-                    {% if row.qr_file %}
-                    <button type="button"
-                            class="wsm-btn-qr"
-                            data-ssid="{{ row.ssid }}"
-                            data-pass="{{ row.password }}"
-                            data-img="/plugins/wpa_sec_manager/qr/{{ row.qr_file }}"
-                            onclick="openQrModal(this)">
-                        QR Code
-                    </button>
+                    {% if entry.wigle_url %}
+                    <a href="{{ entry.wigle_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-wigle">Map</a>
                     {% else %}
-                    <span>N/A</span>
+                    <span style="color:#666;">N/A</span>
                     {% endif %}
                 </td>
-            </tr>
-            {% else %}
-            <tr>
-                <td colspan="5">No entries found in {{ potfile_path }}.</td>
+                <td>
+                    <button class="btn btn-qr" onclick="showQR('{{ entry.ssid }}', '{{ entry.password }}')">QR</button>
+                </td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
-    
-    <!-- QR Popup Modal -->
-    <div id="qrModal" class="wsm-modal" onclick="closeQrModal(event)">
-        <div class="wsm-modal-content" onclick="event.stopPropagation()">
-            <span class="wsm-close" onclick="document.getElementById('qrModal').style.display='none'">&times;</span>
-            <h3 id="modalSsid" style="margin-top: 5px; word-break: break-all;"></h3>
-            <img id="modalQrImg" src="" alt="Wi-Fi QR Code">
-            <p style="margin: 5px 0;">Password: <code id="modalPass"></code></p>
-        </div>
+</div>
+
+<div id="qrModal" class="qr-modal" onclick="closeQR()">
+    <div class="qr-modal-content" onclick="event.stopPropagation()">
+        <h3 id="qrTitle" style="margin-top:0; color:#00e676;"></h3>
+        <img id="qrImage" src="" alt="Wi-Fi QR Code">
+        <br>
+        <button class="btn btn-csv" onclick="closeQR()">Close</button>
     </div>
-    
-    <script>
-        function filterPotfile() {
-            const query = document.getElementById("wsmSearch").value.toLowerCase();
-            const rows = document.getElementById("wsmTable").getElementsByTagName("tr");
-            let visible = 0;
-            
-            for (let i = 1; i < rows.length; i++) {
-                const text = (rows[i].textContent || rows[i].innerText).toLowerCase();
-                if (text.indexOf(query) !== -1) {
-                    rows[i].style.display = "";
-                    visible++;
-                } else {
-                    rows[i].style.display = "none";
-                }
-            }
-            document.getElementById("wsmCount").innerText = visible;
+</div>
+
+<script>
+function filterTable() {
+    const input = document.getElementById("searchInput").value.toLowerCase();
+    const rows = document.querySelectorAll("#potfileTable tbody tr");
+    let visible = 0;
+
+    rows.forEach(row => {
+        const ssid = row.cells[0].textContent.toLowerCase();
+        const bssid = row.cells[1].textContent.toLowerCase();
+        if (ssid.includes(input) || bssid.includes(input)) {
+            row.style.display = "";
+            visible++;
+        } else {
+            row.style.display = "none";
         }
-        
-        function openQrModal(btn) {
-            document.getElementById("modalSsid").innerText = btn.getAttribute("data-ssid");
-            document.getElementById("modalPass").innerText = btn.getAttribute("data-pass");
-            document.getElementById("modalQrImg").src = btn.getAttribute("data-img");
-            document.getElementById("qrModal").style.display = "block";
-        }
-        
-        function closeQrModal(event) {
-            if (event.target.id === "qrModal") {
-                document.getElementById("qrModal").style.display = "none";
-            }
-        }
-    </script>
-{% endblock %}
+    });
+    document.getElementById("entryCount").textContent = visible;
+}
+
+function showQR(ssid, password) {
+    const url = `/plugins/wpa_sec_manager/qr?ssid=${encodeURIComponent(ssid)}&password=${encodeURIComponent(password)}`;
+    document.getElementById("qrTitle").textContent = ssid;
+    document.getElementById("qrImage").src = url;
+    document.getElementById("qrModal").style.display = "flex";
+}
+
+function closeQR() {
+    document.getElementById("qrModal").style.display = "none";
+}
+</script>
+</body>
+</html>
 """
 class WpaSecManager(plugins.Plugin):
-    __author__ = '666'
+    __author__ = 'Custom'
     __version__ = '1.2.0'
     __license__ = 'GPL3'
-    __description__ = 'Deduplicates by SSID, sorts, exports CSV, generates local QR codes, and provides a searchable Web UI.'
+    __description__ = 'Manage wpa-sec.cracked.potfile with search, exact-SSID deduplication, CSV export, QR codes, and WiGLE links.'
 
     def __init__(self):
         self.potfile_path = '/etc/pwnagotchi/handshakes/wpa-sec.cracked.potfile'
         self.qr_dir = '/etc/pwnagotchi/handshakes/qrcodes'
-        self.last_mtime = 0
+        self.blueprint = None
 
     def on_loaded(self):
         if 'potfile_path' in self.options:
@@ -236,152 +284,127 @@ class WpaSecManager(plugins.Plugin):
             self.qr_dir = self.options['qr_dir']
 
         os.makedirs(self.qr_dir, exist_ok=True)
-        logging.info(f"[wpa_sec_manager] Loaded. Potfile: {self.potfile_path} | QR dir: {self.qr_dir}")
-        self.clean_and_sort()
+        logging.info("[wpa_sec_manager] Loaded. Potfile: %s", self.potfile_path)
 
-    def on_internet_available(self, agent):
-        if os.path.exists(self.potfile_path):
-            mtime = os.path.getmtime(self.potfile_path)
-            if mtime != self.last_mtime:
-                self.clean_and_sort()
-
-    @staticmethod
-    def _escape_wifi_field(value):
-        for ch in ('\\', ';', ',', '"', ':'):
-            value = value.replace(ch, '\\' + ch)
-        return value
-
-    def ensure_qr_code(self, ssid, password):
-        if not ssid:
-            return None
-
-        os.makedirs(self.qr_dir, exist_ok=True)
-        digest = hashlib.sha256(f"{ssid}\x00{password}".encode('utf-8')).hexdigest()[:16]
-        filename = f"{digest}.png"
-        filepath = os.path.join(self.qr_dir, filename)
-
-        if os.path.exists(filepath):
-            return filename
-
-        esc_ssid = self._escape_wifi_field(ssid)
-        if password:
-            esc_pass = self._escape_wifi_field(password)
-            payload = f"WIFI:T:WPA;S:{esc_ssid};P:{esc_pass};;"
-        else:
-            payload = f"WIFI:T:nopass;S:{esc_ssid};;"
-
-        try:
-            subprocess.run(
-                ['qrencode', '-o', filepath, '-s', '6', '-m', '2', payload],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE
-            )
-            return filename
-        except FileNotFoundError:
-            logging.error("[wpa_sec_manager] 'qrencode' is not installed. Run: sudo apt-get install -y qrencode")
-            return None
-        except subprocess.CalledProcessError as e:
-            logging.error(f"[wpa_sec_manager] qrencode failed for {ssid}: {e.stderr.decode('utf-8', errors='replace')}")
-            return None
-
-    def read_entries(self, generate_qr=False):
+    def _parse_potfile(self):
         entries = []
         if not os.path.exists(self.potfile_path):
             return entries
 
-        seen_ssids = set()
-        try:
-            with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
-                    raw = line.strip()
-                    if not raw:
-                        continue
-
-                    parts = raw.split(':', 3)
-                    if len(parts) == 4:
-                        bssid, station, ssid, password = parts
-                        if ssid in seen_ssids:
-                            continue
-                        seen_ssids.add(ssid)
-
-                        qr_file = self.ensure_qr_code(ssid, password) if generate_qr else None
-                        entries.append({
-                            'bssid': bssid,
-                            'station': station,
-                            'ssid': ssid,
-                            'password': password,
-                            'qr_file': qr_file,
-                            'raw': raw
-                        })
-                    else:
-                        if raw in seen_ssids:
-                            continue
-                        seen_ssids.add(raw)
-                        entries.append({
-                            'bssid': '',
-                            'station': '',
-                            'ssid': raw,
-                            'password': '',
-                            'qr_file': None,
-                            'raw': raw
-                        })
-        except Exception as e:
-            logging.error(f"[wpa_sec_manager] Error reading {self.potfile_path}: {e}")
-
-        entries.sort(key=lambda x: (x['ssid'].lower(), x['bssid'].lower()))
+        with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(':', 3)
+                if len(parts) == 4:
+                    raw_bssid, station_mac, ssid, password = parts
+                    formatted_bssid = format_bssid(raw_bssid)
+                    entries.append({
+                        'raw_line': line,
+                        'raw_bssid': raw_bssid,
+                        'bssid': formatted_bssid,
+                        'station_mac': station_mac,
+                        'ssid': ssid,
+                        'password': password,
+                        'wigle_url': build_wigle_url(formatted_bssid)
+                    })
+        entries.sort(key=lambda x: x['ssid'].lower())
         return entries
 
-    def clean_and_sort(self):
-        if not os.path.exists(self.potfile_path):
-            return
-
-        entries = self.read_entries(generate_qr=True)
-        output = ''.join(row['raw'] + '\n' for row in entries)
-
-        try:
-            with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
-                if f.read() == output:
-                    self.last_mtime = os.path.getmtime(self.potfile_path)
-                    return
-
-            with open(self.potfile_path, 'w', encoding='utf-8') as f:
-                f.write(output)
-
-            self.last_mtime = os.path.getmtime(self.potfile_path)
-            logging.info(f"[wpa_sec_manager] Cleaned, sorted, and generated QR codes for {len(entries)} entries.")
-        except Exception as e:
-            logging.error(f"[wpa_sec_manager] Error writing {self.potfile_path}: {e}")
-
-    def export_csv(self):
-        entries = self.read_entries(generate_qr=False)
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(['SSID', 'Password', 'BSSID', 'Station MAC'])
-        for row in entries:
-            writer.writerow([row['ssid'], row['password'], row['bssid'], row['station']])
-
-        return Response(
-            output.getvalue(),
-            mimetype='text/csv',
-            headers={'Content-Disposition': 'attachment; filename=wpa-sec-cracked.csv'}
-        )
-
     def on_webhook(self, path, request):
-        if path == 'clean':
-            self.clean_and_sort()
-            return redirect('/plugins/wpa_sec_manager/')
-        elif path == 'export':
-            return self.export_csv()
-        elif path and path.startswith('qr/'):
-            filename = os.path.basename(path[3:])
-            if not filename.endswith('.png'):
-                abort(404)
-            return send_from_directory(self.qr_dir, filename)
+        if not self.blueprint:
+            self.blueprint = Blueprint('wpa_sec_manager', __name__)
 
-        entries = self.read_entries(generate_qr=True)
-        return render_template_string(
-            HTML_TEMPLATE,
-            entries=entries,
-            potfile_path=self.potfile_path
-        )
+            @self.blueprint.route('/', methods=['GET'])
+            def index():
+                msg = request.args.get('msg', '')
+                entries = self._parse_potfile()
+                return render_template_string(
+                    HTML_TEMPLATE,
+                    entries=entries,
+                    potfile_path=self.potfile_path,
+                    message=msg
+                )
+
+            @self.blueprint.route('/deduplicate', methods=['POST'])
+            def deduplicate():
+                if not os.path.exists(self.potfile_path):
+                    return redirect(url_for('wpa_sec_manager.index', msg='Potfile not found.'))
+
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                backup_path = f"{self.potfile_path}.{timestamp}.bak"
+                shutil.copy2(self.potfile_path, backup_path)
+
+                seen_ssids = set()
+                unique_lines = []
+                removed_count = 0
+
+                with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        parts = line.split(':', 3)
+                        if len(parts) == 4:
+                            ssid = parts[2]
+                            if ssid not in seen_ssids:
+                                seen_ssids.add(ssid)
+                                unique_lines.append(line)
+                            else:
+                                removed_count += 1
+                        else:
+                            unique_lines.append(line)
+
+                with open(self.potfile_path, 'w', encoding='utf-8') as f:
+                    for line in unique_lines:
+                        f.write(line + '\n')
+
+                msg = f"Removed {removed_count} duplicate SSID(s). Backup saved to {os.path.basename(backup_path)}."
+                return redirect(url_for('wpa_sec_manager.index', msg=msg))
+
+            @self.blueprint.route('/export_csv', methods=['GET'])
+            def export_csv():
+                entries = self._parse_potfile()
+                output = io.StringIO()
+                writer = csv.writer(output)
+                writer.writerow(['SSID', 'BSSID', 'Password', 'WiGLE_URL'])
+
+                for entry in entries:
+                    writer.writerow([
+                        entry['ssid'],
+                        entry['bssid'],
+                        entry['password'],
+                        entry['wigle_url']
+                    ])
+
+                return Response(
+                    output.getvalue(),
+                    mimetype='text/csv',
+                    headers={'Content-Disposition': 'attachment; filename=wpa_sec_cracked.csv'}
+                )
+
+            @self.blueprint.route('/qr', methods=['GET'])
+            def generate_qr():
+                ssid = request.args.get('ssid', '')
+                password = request.args.get('password', '')
+
+                safe_name = "".join(c if c.isalnum() or c in ('-', '_') else '_' for c in ssid)
+                filename = f"{safe_name}.png"
+                filepath = os.path.join(self.qr_dir, filename)
+
+                esc_ssid = ssid.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace(':', '\\:')
+                esc_pass = password.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace(':', '\\:')
+                wifi_payload = f"WIFI:T:WPA;S:{esc_ssid};P:{esc_pass};;"
+
+                try:
+                    subprocess.run(
+                        ['qrencode', '-o', filepath, '-s', '6', wifi_payload],
+                        check=True
+                    )
+                    return send_from_directory(self.qr_dir, filename, mimetype='image/png')
+                except Exception as e:
+                    logging.error("[wpa_sec_manager] QR generation failed: %s", e)
+                    return f"QR generation failed: {e}", 500
+
+        return self.blueprint
