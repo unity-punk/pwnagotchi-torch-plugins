@@ -45,6 +45,8 @@ download to current working directory:
 ```
 wget https://github.com/unity-punk/pwnagotchi-torch-plugins/raw/refs/heads/main/wpa_sec_manager.py
 ```
+screenshot of  web manager:
+<img width="1196" height="331" alt="demo" src="https://github.com/user-attachments/assets/6a2b5694-6e51-4e61-ac59-f74f451bcf09" />
 
 
 CONFIGURE:
