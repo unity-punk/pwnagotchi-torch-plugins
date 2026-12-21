@@ -6,7 +6,7 @@ import logging
 import subprocess
 import urllib.parse
 from datetime import datetime
-from flask import Blueprint, render_template_string, request, redirect, url_for, Response, send_from_directory
+from flask import render_template_string, redirect, Response, send_from_directory
 import pwnagotchi.plugins as plugins
 
 
@@ -186,10 +186,10 @@ HTML_TEMPLATE = """
 
     <div class="toolbar">
         <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Search by SSID or BSSID...">
-        <form method="POST" action="{{ url_for('wpa_sec_manager.deduplicate') }}" style="margin:0;">
+        <form method="POST" action="/plugins/wpa_sec_manager/deduplicate" style="margin:0;">
             <button type="submit" class="btn btn-dedup" onclick="return confirm('Backup potfile and remove duplicate SSIDs?');">Remove Duplicate SSIDs</button>
         </form>
-        <a href="{{ url_for('wpa_sec_manager.export_csv') }}" class="btn btn-csv">Export CSV</a>
+        <a href="/plugins/wpa_sec_manager/export_csv" class="btn btn-csv">Export CSV</a>
     </div>
 
     <table id="potfileTable">
@@ -216,7 +216,7 @@ HTML_TEMPLATE = """
                     {% endif %}
                 </td>
                 <td>
-                    <button class="btn btn-qr" onclick="showQR('{{ entry.ssid }}', '{{ entry.password }}')">QR</button>
+                    <button class="btn btn-qr" data-ssid="{{ entry.ssid }}" data-password="{{ entry.password }}" onclick="showQR(this)">QR</button>
                 </td>
             </tr>
             {% endfor %}
@@ -252,7 +252,9 @@ function filterTable() {
     document.getElementById("entryCount").textContent = visible;
 }
 
-function showQR(ssid, password) {
+function showQR(btn) {
+    const ssid = btn.getAttribute("data-ssid");
+    const password = btn.getAttribute("data-password");
     const url = `/plugins/wpa_sec_manager/qr?ssid=${encodeURIComponent(ssid)}&password=${encodeURIComponent(password)}`;
     document.getElementById("qrTitle").textContent = ssid;
     document.getElementById("qrImage").src = url;
@@ -268,14 +270,13 @@ function closeQR() {
 """
 class WpaSecManager(plugins.Plugin):
     __author__ = '666'
-    __version__ = '1.2.1'
+    __version__ = '1.2.2'
     __license__ = 'GPL3'
     __description__ = 'Manage wpa-sec.cracked.potfile with search, exact-SSID deduplication, CSV export, QR codes, and WiGLE links.'
 
     def __init__(self):
         self.potfile_path = '/etc/pwnagotchi/handshakes/wpa-sec.cracked.potfile'
         self.qr_dir = '/etc/pwnagotchi/handshakes/qrcodes'
-        self.blueprint = None
 
     def on_loaded(self):
         if 'potfile_path' in self.options:
@@ -313,98 +314,94 @@ class WpaSecManager(plugins.Plugin):
         return entries
 
     def on_webhook(self, path, request):
-        if not self.blueprint:
-            self.blueprint = Blueprint('wpa_sec_manager', __name__)
+        route = (path or "").strip("/")
 
-            @self.blueprint.route('/', methods=['GET'])
-            def index():
-                msg = request.args.get('msg', '')
-                entries = self._parse_potfile()
-                return render_template_string(
-                    HTML_TEMPLATE,
-                    entries=entries,
-                    potfile_path=self.potfile_path,
-                    message=msg
-                )
+        # 1. Deduplicate Route (/plugins/wpa_sec_manager/deduplicate)
+        if route == "deduplicate" and request.method == "POST":
+            if not os.path.exists(self.potfile_path):
+                return redirect("/plugins/wpa_sec_manager?msg=" + urllib.parse.quote("Potfile not found."))
 
-            @self.blueprint.route('/deduplicate', methods=['POST'])
-            def deduplicate():
-                if not os.path.exists(self.potfile_path):
-                    return redirect(url_for('wpa_sec_manager.index', msg='Potfile not found.'))
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            backup_path = f"{self.potfile_path}.{timestamp}.bak"
+            shutil.copy2(self.potfile_path, backup_path)
 
-                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-                backup_path = f"{self.potfile_path}.{timestamp}.bak"
-                shutil.copy2(self.potfile_path, backup_path)
+            seen_ssids = set()
+            unique_lines = []
+            removed_count = 0
 
-                seen_ssids = set()
-                unique_lines = []
-                removed_count = 0
-
-                with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
-                    for raw_line in f:
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        parts = line.split(':', 3)
-                        if len(parts) == 4:
-                            ssid = parts[2]
-                            if ssid not in seen_ssids:
-                                seen_ssids.add(ssid)
-                                unique_lines.append(line)
-                            else:
-                                removed_count += 1
-                        else:
+            with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    parts = line.split(':', 3)
+                    if len(parts) == 4:
+                        ssid = parts[2]
+                        if ssid not in seen_ssids:
+                            seen_ssids.add(ssid)
                             unique_lines.append(line)
+                        else:
+                            removed_count += 1
+                    else:
+                        unique_lines.append(line)
 
-                with open(self.potfile_path, 'w', encoding='utf-8') as f:
-                    for line in unique_lines:
-                        f.write(line + '\n')
+            with open(self.potfile_path, 'w', encoding='utf-8') as f:
+                for line in unique_lines:
+                    f.write(line + '\n')
 
-                msg = f"Removed {removed_count} duplicate SSID(s). Backup saved to {os.path.basename(backup_path)}."
-                return redirect(url_for('wpa_sec_manager.index', msg=msg))
+            msg = f"Removed {removed_count} duplicate SSID(s). Backup saved to {os.path.basename(backup_path)}."
+            return redirect("/plugins/wpa_sec_manager?msg=" + urllib.parse.quote(msg))
 
-            @self.blueprint.route('/export_csv', methods=['GET'])
-            def export_csv():
-                entries = self._parse_potfile()
-                output = io.StringIO()
-                writer = csv.writer(output)
-                writer.writerow(['SSID', 'BSSID', 'Password', 'WiGLE_URL'])
+        # 2. Export CSV Route (/plugins/wpa_sec_manager/export_csv)
+        elif route == "export_csv" and request.method == "GET":
+            entries = self._parse_potfile()
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow(['SSID', 'BSSID', 'Password', 'WiGLE_URL'])
 
-                for entry in entries:
-                    writer.writerow([
-                        entry['ssid'],
-                        entry['bssid'],
-                        entry['password'],
-                        entry['wigle_url']
-                    ])
+            for entry in entries:
+                writer.writerow([
+                    entry['ssid'],
+                    entry['bssid'],
+                    entry['password'],
+                    entry['wigle_url']
+                ])
 
-                return Response(
-                    output.getvalue(),
-                    mimetype='text/csv',
-                    headers={'Content-Disposition': 'attachment; filename=wpa_sec_cracked.csv'}
+            return Response(
+                output.getvalue(),
+                mimetype='text/csv',
+                headers={'Content-Disposition': 'attachment; filename=wpa_sec_cracked.csv'}
+            )
+
+        # 3. QR Code Route (/plugins/wpa_sec_manager/qr)
+        elif route == "qr" and request.method == "GET":
+            ssid = request.args.get('ssid', '')
+            password = request.args.get('password', '')
+
+            safe_name = "".join(c if c.isalnum() or c in ('-', '_') else '_' for c in ssid)
+            filename = f"{safe_name}.png"
+            filepath = os.path.join(self.qr_dir, filename)
+
+            esc_ssid = ssid.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace(':', '\\:')
+            esc_pass = password.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace(':', '\\:')
+            wifi_payload = f"WIFI:T:WPA;S:{esc_ssid};P:{esc_pass};;"
+
+            try:
+                subprocess.run(
+                    ['qrencode', '-o', filepath, '-s', '6', wifi_payload],
+                    check=True
                 )
+                return send_from_directory(self.qr_dir, filename, mimetype='image/png')
+            except Exception as e:
+                logging.error("[wpa_sec_manager] QR generation failed: %s", e)
+                return f"QR generation failed: {e}", 500
 
-            @self.blueprint.route('/qr', methods=['GET'])
-            def generate_qr():
-                ssid = request.args.get('ssid', '')
-                password = request.args.get('password', '')
-
-                safe_name = "".join(c if c.isalnum() or c in ('-', '_') else '_' for c in ssid)
-                filename = f"{safe_name}.png"
-                filepath = os.path.join(self.qr_dir, filename)
-
-                esc_ssid = ssid.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace(':', '\\:')
-                esc_pass = password.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace(':', '\\:')
-                wifi_payload = f"WIFI:T:WPA;S:{esc_ssid};P:{esc_pass};;"
-
-                try:
-                    subprocess.run(
-                        ['qrencode', '-o', filepath, '-s', '6', wifi_payload],
-                        check=True
-                    )
-                    return send_from_directory(self.qr_dir, filename, mimetype='image/png')
-                except Exception as e:
-                    logging.error("[wpa_sec_manager] QR generation failed: %s", e)
-                    return f"QR generation failed: {e}", 500
-
-        return self.blueprint
+        # 4. Default Index Route (/plugins/wpa_sec_manager)
+        msg = request.args.get('msg', '')
+        entries = self._parse_potfile()
+        return render_template_string(
+            HTML_TEMPLATE,
+            entries=entries,
+            potfile_path=self.potfile_path,
+            message=msg
+        )
