@@ -187,6 +187,7 @@ HTML_TEMPLATE = """
     <div class="toolbar">
         <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Search by SSID or BSSID...">
         <form method="POST" action="/plugins/wpa_sec_manager/deduplicate" style="margin:0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
             <button type="submit" class="btn btn-dedup" onclick="return confirm('Backup potfile and remove duplicate SSIDs?');">Remove Duplicate SSIDs</button>
         </form>
         <a href="/plugins/wpa_sec_manager/export_csv" class="btn btn-csv">Export CSV</a>
