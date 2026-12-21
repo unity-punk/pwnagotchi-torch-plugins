@@ -26,6 +26,7 @@ def build_wigle_url(formatted_bssid):
         return f"{base}/search?netid={encoded_mac}"
     return ""
 
+
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -53,6 +54,7 @@ HTML_TEMPLATE = """
             color: #9e9e9e;
             font-size: 0.9em;
             margin-bottom: 20px;
+            line-height: 1.5;
         }
         .toolbar {
             display: flex;
@@ -87,6 +89,13 @@ HTML_TEMPLATE = """
         }
         .btn-dedup:hover {
             background-color: #ffab40;
+        }
+        .btn-sync {
+            background-color: #00bcd4;
+            color: #000;
+        }
+        .btn-sync:hover {
+            background-color: #26c6da;
         }
         .btn-csv {
             background-color: #2979ff;
@@ -178,7 +187,10 @@ HTML_TEMPLATE = """
 <body>
 <div class="container">
     <h1>WPA-Sec Potfile Manager</h1>
-    <div class="subtitle">Total Networks: <span id="entryCount">{{ entries|length }}</span> | File: <code>{{ potfile_path }}</code></div>
+    <div class="subtitle">
+        Total Networks: <span id="entryCount">{{ entries|length }}</span><br>
+        Source (Read-Only): <code>{{ source_path }}</code> | Working Copy: <code>{{ managed_path }}</code>
+    </div>
 
     {% if message %}
     <div class="alert">{{ message }}</div>
@@ -186,9 +198,13 @@ HTML_TEMPLATE = """
 
     <div class="toolbar">
         <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Search by SSID or BSSID...">
+        <form method="POST" action="/plugins/wpa_sec_manager/sync" style="margin:0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+            <button type="submit" class="btn btn-sync">Sync New Entries</button>
+        </form>
         <form method="POST" action="/plugins/wpa_sec_manager/deduplicate" style="margin:0;">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
-            <button type="submit" class="btn btn-dedup" onclick="return confirm('Backup potfile and remove duplicate SSIDs?');">Remove Duplicate SSIDs</button>
+            <button type="submit" class="btn btn-dedup" onclick="return confirm('Backup working copy and remove duplicate SSIDs?');">Remove Duplicate SSIDs</button>
         </form>
         <a href="/plugins/wpa_sec_manager/export_csv" class="btn btn-csv">Export CSV</a>
     </div>
@@ -271,29 +287,70 @@ function closeQR() {
 """
 class WpaSecManager(plugins.Plugin):
     __author__ = '666'
-    __version__ = '1.2.2'
+    __version__ = '1.3.0'
     __license__ = 'GPL3'
-    __description__ = 'Manage wpa-sec.cracked.potfile with search, exact-SSID deduplication, CSV export, QR codes, and WiGLE links.'
+    __description__ = 'Manage a safe working copy of wpa-sec.cracked.potfile with search, exact-SSID deduplication, CSV export, QR codes, and WiGLE links.'
 
     def __init__(self):
-        self.potfile_path = '/etc/pwnagotchi/handshakes/wpa-sec.cracked.potfile'
+        self.source_path = '/etc/pwnagotchi/handshakes/wpa-sec.cracked.potfile'
+        self.managed_path = '/etc/pwnagotchi/handshakes/wpa-sec.managed.potfile'
         self.qr_dir = '/etc/pwnagotchi/handshakes/qrcodes'
 
     def on_loaded(self):
         if 'potfile_path' in self.options:
-            self.potfile_path = self.options['potfile_path']
+            self.source_path = self.options['potfile_path']
+        if 'managed_path' in self.options:
+            self.managed_path = self.options['managed_path']
         if 'qr_dir' in self.options:
             self.qr_dir = self.options['qr_dir']
 
         os.makedirs(self.qr_dir, exist_ok=True)
-        logging.info("[wpa_sec_manager] Loaded. Potfile: %s", self.potfile_path)
+        self._ensure_managed_potfile()
+        logging.info("[wpa_sec_manager] Loaded. Source: %s | Working copy: %s", self.source_path, self.managed_path)
+
+    def _ensure_managed_potfile(self):
+        """Creates the working copy from source_path if it does not exist yet."""
+        if not os.path.exists(self.managed_path) and os.path.exists(self.source_path):
+            os.makedirs(os.path.dirname(self.managed_path), exist_ok=True)
+            shutil.copy2(self.source_path, self.managed_path)
+            logging.info("[wpa_sec_manager] Created working copy at %s", self.managed_path)
+
+    def _sync_from_source(self):
+        """Appends any new lines from source_path into managed_path without touching source_path."""
+        self._ensure_managed_potfile()
+        if not os.path.exists(self.source_path):
+            return 0
+
+        existing_lines = set()
+        if os.path.exists(self.managed_path):
+            with open(self.managed_path, 'r', encoding='utf-8', errors='replace') as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if line:
+                        existing_lines.add(line)
+
+        new_lines = []
+        with open(self.source_path, 'r', encoding='utf-8', errors='replace') as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if line and line not in existing_lines:
+                    new_lines.append(line)
+                    existing_lines.add(line)
+
+        if new_lines:
+            with open(self.managed_path, 'a', encoding='utf-8') as f:
+                for line in new_lines:
+                    f.write(line + '\n')
+
+        return len(new_lines)
 
     def _parse_potfile(self):
+        self._ensure_managed_potfile()
         entries = []
-        if not os.path.exists(self.potfile_path):
+        if not os.path.exists(self.managed_path):
             return entries
 
-        with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
+        with open(self.managed_path, 'r', encoding='utf-8', errors='replace') as f:
             for raw_line in f:
                 line = raw_line.strip()
                 if not line:
@@ -317,20 +374,27 @@ class WpaSecManager(plugins.Plugin):
     def on_webhook(self, path, request):
         route = (path or "").strip("/")
 
-        # 1. Deduplicate Route (/plugins/wpa_sec_manager/deduplicate)
-        if route == "deduplicate" and request.method == "POST":
-            if not os.path.exists(self.potfile_path):
-                return redirect("/plugins/wpa_sec_manager?msg=" + urllib.parse.quote("Potfile not found."))
+        # 1. Sync New Entries Route (/plugins/wpa_sec_manager/sync)
+        if route == "sync" and request.method == "POST":
+            added_count = self._sync_from_source()
+            msg = f"Synced {added_count} new entr{'y' if added_count == 1 else 'ies'} from original potfile."
+            return redirect("/plugins/wpa_sec_manager?msg=" + urllib.parse.quote(msg))
+
+        # 2. Deduplicate Route (/plugins/wpa_sec_manager/deduplicate)
+        elif route == "deduplicate" and request.method == "POST":
+            self._ensure_managed_potfile()
+            if not os.path.exists(self.managed_path):
+                return redirect("/plugins/wpa_sec_manager?msg=" + urllib.parse.quote("Working potfile not found."))
 
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            backup_path = f"{self.potfile_path}.{timestamp}.bak"
-            shutil.copy2(self.potfile_path, backup_path)
+            backup_path = f"{self.managed_path}.{timestamp}.bak"
+            shutil.copy2(self.managed_path, backup_path)
 
             seen_ssids = set()
             unique_lines = []
             removed_count = 0
 
-            with open(self.potfile_path, 'r', encoding='utf-8', errors='replace') as f:
+            with open(self.managed_path, 'r', encoding='utf-8', errors='replace') as f:
                 for raw_line in f:
                     line = raw_line.strip()
                     if not line:
@@ -346,14 +410,14 @@ class WpaSecManager(plugins.Plugin):
                     else:
                         unique_lines.append(line)
 
-            with open(self.potfile_path, 'w', encoding='utf-8') as f:
+            with open(self.managed_path, 'w', encoding='utf-8') as f:
                 for line in unique_lines:
                     f.write(line + '\n')
 
-            msg = f"Removed {removed_count} duplicate SSID(s). Backup saved to {os.path.basename(backup_path)}."
+            msg = f"Removed {removed_count} duplicate SSID(s) from working copy. Backup saved to {os.path.basename(backup_path)}."
             return redirect("/plugins/wpa_sec_manager?msg=" + urllib.parse.quote(msg))
 
-        # 2. Export CSV Route (/plugins/wpa_sec_manager/export_csv)
+        # 3. Export CSV Route (/plugins/wpa_sec_manager/export_csv)
         elif route == "export_csv" and request.method == "GET":
             entries = self._parse_potfile()
             output = io.StringIO()
@@ -374,7 +438,7 @@ class WpaSecManager(plugins.Plugin):
                 headers={'Content-Disposition': 'attachment; filename=wpa_sec_cracked.csv'}
             )
 
-        # 3. QR Code Route (/plugins/wpa_sec_manager/qr)
+        # 4. QR Code Route (/plugins/wpa_sec_manager/qr)
         elif route == "qr" and request.method == "GET":
             ssid = request.args.get('ssid', '')
             password = request.args.get('password', '')
@@ -397,12 +461,13 @@ class WpaSecManager(plugins.Plugin):
                 logging.error("[wpa_sec_manager] QR generation failed: %s", e)
                 return f"QR generation failed: {e}", 500
 
-        # 4. Default Index Route (/plugins/wpa_sec_manager)
+        # 5. Default Index Route (/plugins/wpa_sec_manager)
         msg = request.args.get('msg', '')
         entries = self._parse_potfile()
         return render_template_string(
             HTML_TEMPLATE,
             entries=entries,
-            potfile_path=self.potfile_path,
+            source_path=self.source_path,
+            managed_path=self.managed_path,
             message=msg
         )
